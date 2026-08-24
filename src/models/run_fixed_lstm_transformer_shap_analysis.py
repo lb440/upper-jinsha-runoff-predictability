@@ -41,6 +41,7 @@ HORIZONS = [1, 3, 7, 15]
 TRAIN_END_DATE = pd.Timestamp("2014-12-31")
 VAL_END_DATE = pd.Timestamp("2016-12-31")
 TEST_END_DATE = pd.Timestamp("2020-12-31")
+COMMON_TRAIN_START_DATE = pd.Timestamp("2006-04-15")
 
 FIXED_PARAMS = {
     "batch_size": 16,
@@ -65,6 +66,8 @@ SCHEDULER_PATIENCE = 5
 SCHEDULER_MIN_LR = 1e-6
 N_BACKGROUND = int(os.environ.get("SHAP_N_BACKGROUND", "200"))
 N_EXPLAIN = int(os.environ.get("SHAP_N_EXPLAIN", "400"))
+SHAP_SAMPLING_SEED = 222
+SHAP_BOOTSTRAP_REPLICATES = 1000
 DEVICE = torch.device(
     "cuda"
     if torch.cuda.is_available() and os.environ.get("SHAP_DEVICE", "cuda").lower() != "cpu"
@@ -87,6 +90,48 @@ def read_csv_auto(path):
         return pd.read_csv(path, encoding="utf-8")
     except UnicodeDecodeError:
         return pd.read_csv(path, encoding="gbk")
+
+
+def balanced_stratified_indices(dates, strata, sample_size, seed, eligible=None):
+    """Select approximately equal counts per stratum with a fixed seed."""
+    dates = pd.Series(pd.to_datetime(dates)).reset_index(drop=True)
+    strata = pd.Series(strata).astype(str).reset_index(drop=True)
+    if eligible is None:
+        eligible = np.ones(len(dates), dtype=bool)
+    eligible = np.asarray(eligible, dtype=bool)
+    candidate_indices = np.flatnonzero(eligible)
+    if sample_size > len(candidate_indices):
+        raise ValueError("Requested more SHAP samples than eligible candidates.")
+
+    rng = np.random.RandomState(seed)
+    unique_strata = sorted(strata.iloc[candidate_indices].unique())
+    base, remainder = divmod(sample_size, len(unique_strata))
+    selected = []
+    records = []
+    for rank, stratum in enumerate(unique_strata):
+        members = candidate_indices[strata.iloc[candidate_indices].values == stratum]
+        take = base + (1 if rank < remainder else 0)
+        if take > len(members):
+            raise ValueError(
+                "Stratum %s has %d candidates; %d requested."
+                % (stratum, len(members), take)
+            )
+        chosen = np.sort(rng.choice(members, size=take, replace=False))
+        selected.extend(chosen.tolist())
+        records.extend(
+            {
+                "array_index": int(idx),
+                "target_date": dates.iloc[idx].strftime("%Y-%m-%d"),
+                "stratum": stratum,
+            }
+            for idx in chosen
+        )
+
+    selected = np.asarray(sorted(selected), dtype=int)
+    selection = pd.DataFrame(records).sort_values("target_date").reset_index(drop=True)
+    if len(selected) != sample_size or len(np.unique(selected)) != sample_size:
+        raise RuntimeError("Stratified SHAP sampling returned an invalid sample set.")
+    return selected, selection
 
 
 def serialize_minmax_scaler(scaler):
@@ -495,8 +540,39 @@ def save_prediction_and_metrics(horizon, split, evaluation, checkpoint_path, bes
 def run_shap(horizon, model, split, checkpoint_path, evaluation):
     h_dir = OUTPUT_ROOT / ("H%dd" % horizon)
     h_dir.mkdir(parents=True, exist_ok=True)
-    background_data = torch.FloatTensor(split["x_train_norm"][:N_BACKGROUND]).to(DEVICE)
-    x_explain_np = split["x_test_norm"][:N_EXPLAIN]
+    all_dates = split["data_time"]
+    train_dates = all_dates.iloc[split["train_idx"]].reset_index(drop=True)
+    test_dates = all_dates.iloc[split["test_idx"]].reset_index(drop=True)
+    train_strata = train_dates.dt.month.map(lambda month: "M%02d" % month)
+    test_strata = test_dates.dt.strftime("%Y-M%m")
+    background_indices, background_selection = balanced_stratified_indices(
+        train_dates,
+        train_strata,
+        N_BACKGROUND,
+        SHAP_SAMPLING_SEED,
+        eligible=train_dates.ge(COMMON_TRAIN_START_DATE),
+    )
+    explain_indices, explain_selection = balanced_stratified_indices(
+        test_dates,
+        test_strata,
+        N_EXPLAIN,
+        SHAP_SAMPLING_SEED,
+    )
+    background_selection.insert(0, "selection_role", "background")
+    explain_selection.insert(0, "selection_role", "explained")
+    background_selection.to_csv(
+        h_dir / ("background_sample_index_H%dd.csv" % horizon),
+        index=False,
+        encoding="utf-8-sig",
+    )
+    explain_selection.to_csv(
+        h_dir / ("explained_sample_index_H%dd.csv" % horizon),
+        index=False,
+        encoding="utf-8-sig",
+    )
+
+    background_data = torch.FloatTensor(split["x_train_norm"][background_indices]).to(DEVICE)
+    x_explain_np = split["x_test_norm"][explain_indices]
     x_explain = torch.FloatTensor(x_explain_np).to(DEVICE)
 
     print(
@@ -523,11 +599,45 @@ def run_shap(horizon, model, split, checkpoint_path, evaluation):
         encoding="utf-8-sig",
     )
 
+    # Signed lag averages are retained only for optional directional summaries.
     shap_values_agg = np.mean(shap_values, axis=1)
-    shap_importance = np.mean(np.abs(shap_values_agg), axis=0)
-    pd.DataFrame({"Feature": FEATURE_COLS, "Mean_abs_SHAP": shap_importance}).sort_values(
-        "Mean_abs_SHAP", ascending=False
-    ).to_csv(h_dir / ("shap_feature_importance_H%dd.csv" % horizon), index=False, encoding="utf-8-sig")
+    # Manuscript importance: take absolute values before averaging over samples and lags.
+    shap_importance = np.mean(np.abs(shap_values), axis=(0, 1))
+
+    fast_idx = [FEATURE_COLS.index(name) for name in FAST_FEATURES]
+    slow_idx = [FEATURE_COLS.index(name) for name in SLOW_SEASONAL_FEATURES]
+    abs_shap_values = np.abs(shap_values)
+    bootstrap_rng = np.random.RandomState(SHAP_SAMPLING_SEED)
+    bootstrap_variable = np.empty(
+        (SHAP_BOOTSTRAP_REPLICATES, len(FEATURE_COLS)), dtype=np.float64
+    )
+    bootstrap_group_share = np.empty((SHAP_BOOTSTRAP_REPLICATES, 2), dtype=np.float64)
+    for bootstrap_id in range(SHAP_BOOTSTRAP_REPLICATES):
+        sampled_rows = bootstrap_rng.randint(0, len(shap_values), size=len(shap_values))
+        replicate_importance = abs_shap_values[sampled_rows].mean(axis=(0, 1))
+        bootstrap_variable[bootstrap_id] = replicate_importance
+        fast_value = replicate_importance[fast_idx].sum()
+        slow_value = replicate_importance[slow_idx].sum()
+        total_value = fast_value + slow_value
+        bootstrap_group_share[bootstrap_id] = [
+            fast_value / total_value,
+            slow_value / total_value,
+        ]
+
+    variable_ci = np.percentile(bootstrap_variable, [2.5, 97.5], axis=0)
+    importance_table = pd.DataFrame(
+        {
+            "Feature": FEATURE_COLS,
+            "Mean_abs_SHAP": shap_importance,
+            "Bootstrap_95CI_low": variable_ci[0],
+            "Bootstrap_95CI_high": variable_ci[1],
+        }
+    ).sort_values("Mean_abs_SHAP", ascending=False)
+    importance_table.to_csv(
+        h_dir / ("shap_feature_importance_H%dd.csv" % horizon),
+        index=False,
+        encoding="utf-8-sig",
+    )
 
     x_explain_agg = np.mean(x_explain_np, axis=1)
     np.savez(
@@ -550,10 +660,16 @@ def run_shap(horizon, model, split, checkpoint_path, evaluation):
         "random_seed": FIXED_PARAMS["random_seed"],
         "fixed_architecture": FIXED_PARAMS,
         "explainer": "shap.GradientExplainer",
-        "background_dataset": "first training samples after chronological split and training-set normalization",
+        "background_dataset": "month-stratified common training-period sample after training-set normalization",
+        "background_common_start_date": COMMON_TRAIN_START_DATE.strftime("%Y-%m-%d"),
         "background_samples": int(background_data.shape[0]),
-        "explained_dataset": "first test samples after chronological split and training-set normalization",
+        "explained_dataset": "year-by-month stratified test sample using common target dates across lead times",
         "explained_test_samples": int(x_explain.shape[0]),
+        "explained_date_min": explain_selection["target_date"].min(),
+        "explained_date_max": explain_selection["target_date"].max(),
+        "sampling_seed": SHAP_SAMPLING_SEED,
+        "variable_importance_formula": "mean(abs(phi), axis=(sample, lag))",
+        "bootstrap_replicates": SHAP_BOOTSTRAP_REPLICATES,
         "input_tensor_shape": list(x_explain.shape),
         "shap_values_shape": list(shap_values.shape),
         "device": str(DEVICE),
@@ -562,10 +678,10 @@ def run_shap(horizon, model, split, checkpoint_path, evaluation):
     with open(h_dir / ("shap_run_metadata_H%dd.json" % horizon), "w", encoding="utf-8") as f:
         json.dump(shap_metadata, f, indent=2)
 
-    importance_by_feature = dict(zip(FEATURE_COLS, shap_importance))
-    fast_raw = float(sum(importance_by_feature[f] for f in FAST_FEATURES))
-    slow_raw = float(sum(importance_by_feature[f] for f in SLOW_SEASONAL_FEATURES))
+    fast_raw = float(shap_importance[fast_idx].sum())
+    slow_raw = float(shap_importance[slow_idx].sum())
     total_raw = fast_raw + slow_raw
+    group_ci = np.percentile(bootstrap_group_share, [2.5, 97.5], axis=0)
     return {
         "Lead time (d)": horizon,
         "Fast-response group": fast_raw / total_raw,
@@ -573,6 +689,10 @@ def run_shap(horizon, model, split, checkpoint_path, evaluation):
         "Fast-response raw Mean_abs_SHAP sum": fast_raw,
         "Slow/seasonal raw Mean_abs_SHAP sum": slow_raw,
         "Total raw Mean_abs_SHAP sum": total_raw,
+        "Fast-response bootstrap 95CI low": float(group_ci[0, 0]),
+        "Fast-response bootstrap 95CI high": float(group_ci[1, 0]),
+        "Slow/seasonal bootstrap 95CI low": float(group_ci[0, 1]),
+        "Slow/seasonal bootstrap 95CI high": float(group_ci[1, 1]),
     }
 
 
